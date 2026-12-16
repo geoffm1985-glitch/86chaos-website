@@ -16,18 +16,27 @@ export function validEmail(value) {
   const [local, domain] = parts;
   return !!local && local.length <= 64 && !local.startsWith('.') && !local.endsWith('.') && !local.includes('..') && /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local) && !!domain && domain.length <= 253 && domain.includes('.') && domain.split('.').every(label => /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label)) && /^[a-zA-Z]{2,63}$/.test(domain.split('.').at(-1));
 }
+function redisCredentials(env) {
+  // Vercel Marketplace uses KV_REST_API_*; keep explicit Upstash configuration authoritative.
+  if (env.UPSTASH_REDIS_REST_URL !== undefined || env.UPSTASH_REDIS_REST_TOKEN !== undefined) {
+    return {url:env.UPSTASH_REDIS_REST_URL,token:env.UPSTASH_REDIS_REST_TOKEN};
+  }
+  return {url:env.KV_REST_API_URL,token:env.KV_REST_API_TOKEN};
+}
 function config(env) {
+  const redis = redisCredentials(env);
   const from = env.LAUNCH_FROM_EMAIL || env.BETA_FROM_EMAIL || '';
   const address = from.match(/<([^<>]+)>$/)?.[1] || from;
   const origins = (env.LAUNCH_ALLOWED_ORIGINS || 'https://86chaos.com,https://www.86chaos.com').split(',').map(x => x.trim());
   const hosts = (env.TURNSTILE_HOSTNAMES || '86chaos.com,www.86chaos.com').split(',').map(x => x.trim());
   const siteKey = env.PUBLIC_TURNSTILE_SITE_KEY || '';
-  const ready = env.LAUNCH_FORM_ENABLED === 'true' && !!env.RESEND_API_KEY && validEmail(address) && address.toLowerCase().endsWith('@86chaos.com') && !/[\r\n]/.test(from) && !!env.TURNSTILE_SECRET_KEY && !/^[123]x000/.test(env.TURNSTILE_SECRET_KEY) && !!siteKey && !/^[123]x000/.test(siteKey) && /^https:\/\/[^/]+\.upstash\.io\/?$/.test(env.UPSTASH_REDIS_REST_URL || '') && !!env.UPSTASH_REDIS_REST_TOKEN && (env.LAUNCH_HASH_SECRET || '').length >= 32;
+  const ready = env.LAUNCH_FORM_ENABLED === 'true' && !!env.RESEND_API_KEY && validEmail(address) && address.toLowerCase().endsWith('@86chaos.com') && !/[\r\n]/.test(from) && !!env.TURNSTILE_SECRET_KEY && !/^[123]x000/.test(env.TURNSTILE_SECRET_KEY) && !!siteKey && !/^[123]x000/.test(siteKey) && /^https:\/\/[^/]+\.upstash\.io\/?$/.test(redis.url || '') && !!redis.token && (env.LAUNCH_HASH_SECRET || '').length >= 32;
   return { from, origins, hosts, siteKey, ready };
 }
 export function createRedisStore(env, fetcher = fetch) {
+  const redis = redisCredentials(env);
   async function command(...args) {
-    const response = await fetcher(env.UPSTASH_REDIS_REST_URL, { method:'POST', headers:{ Authorization:`Bearer ${env.UPSTASH_REDIS_REST_TOKEN}`, 'Content-Type':'application/json' }, body:JSON.stringify(args), signal:AbortSignal.timeout(6000) });
+    const response = await fetcher(redis.url, { method:'POST', headers:{ Authorization:`Bearer ${redis.token}`, 'Content-Type':'application/json' }, body:JSON.stringify(args), signal:AbortSignal.timeout(6000) });
     if (!response.ok) throw new Error('Store unavailable');
     const data = await response.json();
     if (data.error) throw new Error('Store unavailable');
