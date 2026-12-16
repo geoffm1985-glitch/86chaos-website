@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture,testEnv} from './signup-fixture.mjs';
-import {validEmail,createRedisStore,CONSENT_TEXT,readBody} from '../src/lib/launch-signup.mjs';
+import {validEmail,createRedisStore,CONSENT_TEXT,readBody,syncLaunchContact} from '../src/lib/launch-signup.mjs';
 import retired from '../api/apply.js';
 const good={email:'owner@example.com',consent:true,token:'good-token'};
 test('valid signup persists explicit consent and notifies Geoffrey with an authorized sender',async()=>{const f=fixture();const r=await f.call({...good,name:'Geoff',restaurant:'Local Kitchen'});assert.equal(r.statusCode,200);assert.equal(f.mail.length,1);const record=[...f.records.values()][0];assert.equal(record.status,'accepted');assert.equal(record.consent,true);assert.equal(record.consentText,CONSENT_TEXT);assert.match(record.submittedAt,/Z$/);assert.deepEqual(f.mail[0].payload.to,['Geoffrey@86chaos.com']);assert.equal(f.mail[0].payload.from,testEnv.BETA_FROM_EMAIL);assert.equal(f.mail[0].payload.reply_to,good.email);assert.equal(f.mail[0].payload.subject,'86 Chaos — New Launch Interest Signup');});
@@ -30,3 +30,47 @@ test('streamed request length is bounded without Content-Length',async()=>{async
 test('Vercel IP must come from trusted edge header',async()=>{const f=fixture({env:{...testEnv,VERCEL:'1'}});assert.equal((await f.call()).statusCode,503);assert.equal((await f.call(good,{headers:{origin:'https://www.86chaos.com','content-type':'application/json','x-vercel-forwarded-for':'203.0.113.4'}})).statusCode,200);});
 test('REST adapter sends atomic rate, conditional lock and retention commands',async()=>{const calls=[];const store=createRedisStore(testEnv,async(url,opts)=>{calls.push(JSON.parse(opts.body));return new Response(JSON.stringify({result:'OK'}));});await store.rate('hashed',600);await store.create('record',{status:'pending'});await store.lock('lock','token');await store.unlock('lock','token');assert.equal(calls[0][0],'EVAL');assert(calls[0][1].includes('EXPIRE'));assert.deepEqual(calls[1].slice(-3),['EX',15552000,'NX']);assert.deepEqual(calls[2].slice(-3),['EX',60,'NX']);assert(calls[3][1].includes("redis.call('GET'"));});
 test('retired beta route cannot send mail',()=>{const res={setHeader(){},status(n){this.code=n;return this;},json(x){this.body=x;}};retired({},res);assert.equal(res.code,410);assert.equal(res.body.ok,false);});
+
+const segmentId='78261eea-8f8b-4381-83c6-79fa7120f1cf';
+const contactId='e169aa45-1ecf-4183-9955-b1499d5701d3';
+const audience={segment:segmentId,key:'mock-private-contacts'};
+const response=(data,status=200)=>new Response(JSON.stringify(data),{status});
+test('new consented contact is created in the launch segment with no unsubscribe override',async()=>{
+  const calls=[];const result=await syncLaunchContact({email:'owner@example.com',name:'Owner',consent:true},audience,async(url,opts)=>{
+    calls.push({url,opts});return calls.length===1?response({},404):response({id:contactId});
+  });assert.deepEqual(result,{state:'synced',contactId,newContact:true});
+  assert.equal(calls[1].url,'https://api.resend.com/contacts');
+  assert.deepEqual(JSON.parse(calls[1].opts.body),{email:'owner@example.com',first_name:'Owner',segments:[{id:segmentId}]});
+});
+test('existing global unsubscribe is preserved without mutation',async()=>{
+  let calls=0;const result=await syncLaunchContact({...good},audience,async(url,opts)=>{
+    calls++;assert.equal(opts.method,'GET');return response({id:contactId,unsubscribed:true});
+  });assert.equal(calls,1);assert.equal(result.state,'opted_out');
+});
+test('existing subscribed contact gets membership only, no profile or opt-out changes',async()=>{
+  const calls=[];const result=await syncLaunchContact(good,audience,async(url,opts)=>{
+    calls.push({url,opts});return calls.length===1?response({id:contactId,unsubscribed:false}):response({id:segmentId});
+  });assert.equal(result.state,'synced');assert.equal(calls[1].opts.method,'POST');assert.equal(calls[1].url,'https://api.resend.com/contacts/'+contactId+'/segments/'+segmentId);assert.equal(calls[1].opts.body,undefined);
+});
+test('existing segment membership is recognized after a conflicting response',async()=>{
+  let calls=0;const result=await syncLaunchContact(good,audience,async()=>{
+    calls++;return calls===1?response({id:contactId,unsubscribed:false}):calls===2?response({},409):response({data:[{id:segmentId}]});
+  });assert.equal(result.state,'synced');assert.equal(calls,3);
+});
+test('missing consent and contact API permission errors cannot enroll a contact',async()=>{
+  await assert.rejects(syncLaunchContact({...good,consent:false},audience,async()=>{throw new Error('unexpected network call');}),/consent/);
+  let calls=0;await assert.rejects(syncLaunchContact(good,audience,async()=>{calls++;return response({},403);}),/lookup/);assert.equal(calls,1);
+});
+test('audience outage preserves owner receipt; retry completes signup and sends one welcome',async()=>{
+  let fail=true,owner=0,welcome=0,create=0;
+  const f=fixture({env:{...testEnv,RESEND_LAUNCH_SEGMENT_ID:segmentId,RESEND_CONTACTS_API_KEY:audience.key},fetcher:async(url,opts)=>{
+    if(url.includes('siteverify'))return response({success:true,action:'launch_signup',hostname:'www.86chaos.com'});
+    if(url.endsWith('/emails')){const payload=JSON.parse(opts.body);if(payload.to[0]==='Geoffrey@86chaos.com')owner++;else welcome++;return response({id:'mail-id'});}
+    if(url.includes('/contacts/'))return fail?response({},403):response({},404);
+    if(url.endsWith('/contacts')){create++;return response({id:contactId});}
+    throw new Error('unexpected request');
+  }});
+  assert.equal((await f.call(good)).statusCode,503);assert.equal(owner,1);assert.equal([...f.records.values()][0].audienceSync,'pending');
+  fail=false;assert.equal((await f.call(good)).statusCode,200);assert.equal((await f.call(good)).statusCode,200);
+  assert.equal(owner,1);assert.equal(create,1);assert.equal(welcome,1);assert.equal([...f.records.values()][0].audienceSync,'synced');
+});
