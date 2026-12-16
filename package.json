@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "astro dev",
-    "build": "node scripts/prepare-yardmaster-release.mjs && node scripts/fetch-android-preview.mjs && astro build",
+    "build": "npm run test:signup && node scripts/prepare-yardmaster-release.mjs && node scripts/fetch-android-preview.mjs && astro build",
     "preview": "astro preview",
     "test:yardmaster": "node scripts/prepare-yardmaster-release.mjs && node scripts/verify-yardmaster-release.mjs",
     "build:website": "astro build",
