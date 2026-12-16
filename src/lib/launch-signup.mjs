@@ -83,6 +83,39 @@ export function buildEmail(record, from) {
   const fields = [['First name',record.name || 'Not supplied'],['Email',record.email],['Restaurant / business',record.restaurant || 'Not supplied'],['Submitted (UTC)',record.submittedAt],['Consent','Explicitly agreed'],['Consent wording',CONSENT_TEXT],['Consent version',record.consentVersion],['Record ID',record.id]];
   return {from, to:['Geoffrey@86chaos.com'], reply_to:record.email, subject:'86 Chaos — New Launch Interest Signup', text:fields.map(([k,v]) => `${k}: ${v}`).join('\n'), html:`<h1>New 86 Chaos launch interest signup</h1>${fields.map(([k,v]) => `<p><strong>${escapeHtml(k)}:</strong> ${escapeHtml(v)}</p>`).join('')}`};
 }
+// Contacts are optional until the owner configures a specific Resend segment.
+function audienceConfig(env) {
+  const segment = (env.RESEND_LAUNCH_SEGMENT_ID || '').trim();
+  if (!segment) return null;
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(segment)) throw new Error('Invalid audience configuration');
+  const key = env.RESEND_CONTACTS_API_KEY || env.RESEND_API_KEY;
+  if (!key) throw new Error('Missing audience configuration');
+  return {segment,key};
+}
+export async function syncLaunchContact(record, cfg, fetcher = fetch) {
+  if (record.consent !== true || !validEmail(record.email)) throw new Error('Missing signup consent');
+  async function request(path, method = 'GET', body) {
+    const response = await fetcher('https://api.resend.com'+path, {
+      method,headers:{Authorization:'Bearer '+cfg.key,'Content-Type':'application/json'},
+      ...(body === undefined ? {} : {body:JSON.stringify(body)}),signal:AbortSignal.timeout(4000)
+    });
+    return {ok:response.ok,status:response.status,data:await response.json().catch(()=>({}))};
+  }
+  const path = '/contacts/'+encodeURIComponent(record.email);
+  const contact = await request(path);
+  if (contact.status === 404) {
+    // No PATCH to subscription status: an existing opt-out must never be reset.
+    const created = await request('/contacts','POST',{email:record.email,...(record.name ? {first_name:record.name}:{}),segments:[{id:cfg.segment}]});
+    if (!created.ok || typeof created.data.id !== 'string' || !created.data.id) throw new Error('Audience create unavailable');
+    return {state:'synced',contactId:created.data.id};
+  }
+  if (!contact.ok || typeof contact.data.id !== 'string' || !contact.data.id || typeof contact.data.unsubscribed !== 'boolean') throw new Error('Audience lookup unavailable');
+  if (contact.data.unsubscribed) return {state:'opted_out',contactId:contact.data.id};
+  // Add membership only, never edit an existing contact's identity or unsubscribe state.
+  const added = await request('/contacts/'+encodeURIComponent(contact.data.id)+'/segments/'+encodeURIComponent(cfg.segment),'POST');
+  if (!added.ok || added.data.id !== cfg.segment) throw new Error('Audience membership unavailable');
+  return {state:'synced',contactId:contact.data.id};
+}
 export function createSignupHandler({env = process.env, fetcher = fetch, store, now = () => Date.now(), uuid = randomUUID} = {}) {
   return async (req, res) => {
     res.setHeader('Cache-Control','no-store');
@@ -115,7 +148,19 @@ export function createSignupHandler({env = process.env, fetcher = fetch, store, 
       lockKey = `${key}:lock`; lockToken = uuid();
       if (!await db.lock(lockKey,lockToken)) { lockToken = null; res.setHeader('Retry-After','60'); return send(409,'A request is already being processed. Please wait a minute before trying again.'); }
       let record = await db.get(key);
-      if (record?.status === 'accepted') return send(200,SUCCESS);
+      const audience = audienceConfig(env);
+      const finishAudience = async current => {
+        if (!audience || current.audienceSync !== 'pending') return send(200,SUCCESS);
+        try {
+          const outcome = await syncLaunchContact(current,audience,fetcher);
+          await db.save(key,{...current,audienceSync:outcome.state,resendContactId:outcome.contactId,audienceSyncedAt:new Date(now()).toISOString()});
+          return send(200,outcome.state==='opted_out'?'Your request was received. Your existing unsubscribe preference has been preserved.':SUCCESS);
+        } catch {
+          // Keep the consent and already-sent owner notification; a retry does not resend it.
+          return send(503,'Your request was received, but we couldn’t confirm your mailing-list registration. Please try again shortly.');
+        }
+      };
+      if (record?.status === 'accepted') return finishAudience(record);
       if (record && now() - Date.parse(record.submittedAt) >= 23 * 60 * 60 * 1000) return send(503,'We need to check an earlier request. Please email Geoffrey@86chaos.com.');
       if (!record) {
         record = {id:uuid(),email,name:(body.name || '').trim(),restaurant:(body.restaurant || '').trim(),submittedAt:new Date(now()).toISOString(),consent:true,consentVersion:CONSENT_VERSION,consentText:CONSENT_TEXT,status:'pending'};
@@ -126,8 +171,9 @@ export function createSignupHandler({env = process.env, fetcher = fetch, store, 
       const response = await fetcher('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${env.RESEND_API_KEY}`,'Content-Type':'application/json','Idempotency-Key':`launch-${record.id}`},body:JSON.stringify(record.mail),signal:AbortSignal.timeout(10000)});
       const result = await response.json().catch(() => ({}));
       if (!response.ok || typeof result.id !== 'string' || !result.id) return send(502,'We couldn’t send your request. Please try again shortly.');
-      await db.save(key,{...record,status:'accepted',providerId:result.id,acceptedAt:new Date(now()).toISOString()});
-      return send(200,SUCCESS);
+      const accepted={...record,status:'accepted',providerId:result.id,acceptedAt:new Date(now()).toISOString(),...(audience?{audienceSync:'pending'}:{})};
+      await db.save(key,accepted);
+      return finishAudience(accepted);
     } catch (error) {
       if (error.status === 413) return send(413,'This request is too large. Please shorten the fields.');
       if (error.status === 400) return send(400,'Please check the form and try again.');
