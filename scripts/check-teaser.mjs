@@ -22,6 +22,12 @@ for(const source of [homeSource,home]){
 assert(!/counter-(?:increment|reset)\s*:\s*step\b|content\s*:\s*counter\(step\)/i.test(siteCss),'No generated workflow sequence numbers');
 for(const id of ['catering','employees','academy','locations','security']) assert(home.includes('id="'+id+'"'),'New marketing section: '+id);
 
+// Keep the public marketing design free of decorative counts and unfinished captions.
+assert(!/\bapproximately\b/i.test(home),'Founder wording must not say approximately');
+assert(!/<(?:small|p)\b[^>]*>\s*(?:Illustration|Workflow illustration|Illustrative learning journey)\s*<\/(?:small|p)>/i.test(home),'No placeholder illustration captions');
+assert(/class="footer-logo"[^>]*>[\s\S]*?<img[^>]*src="\/assets\/logo-main\.png"/i.test(home),'Use the official logo in the footer');
+assert.equal((home.match(/class="feature-visual"/g)||[]).length,6,'Each feature card has its own visual');
+assert(!/<(?:span|div)\b[^>]*>\s*\d{1,2}(?:\s*\/)?\s*<\/(?:span|div)>/i.test(home.replace(/<div class="founder-number"><span>25<\/span>/g,'')),'No standalone decorative number labels');
 for(const expected of ['Coming soon','No hidden charges','No long-term contracts','Chilton App Works LLC','/privacy']) assert(home.includes(expected),expected);
 // Owner 2026-10-26: the public site does not describe features as planned, pending or future roadmap work.
 for(const page of ['dist/index.html','dist/privacy.html']){const text=readFileSync(page,'utf8').replace(/<script[\s\S]*?<\/script>/g,' ').replace(/<[^>]+>/g,' ');assert(!/\b(planned|pending|future development|in development|part of the plan|roadmap)\b/i.test(text),'No roadmap-status wording: '+page);}
