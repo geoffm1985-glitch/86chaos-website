@@ -12,6 +12,16 @@ for(const file of files){
   assert(!/console\.log|innerHTML\s*=/.test(source),'No public PII logging or unsafe HTML sinks: '+file);
 }
 const home=readFileSync('dist/index.html','utf8');
+// Website design rule: use words or icons for card headings and workflow markers, never decorative numbers.
+const homeSource=readFileSync('src/pages/index.astro','utf8');
+const siteCss=readFileSync('src/styles/teaser.css','utf8');
+for(const source of [homeSource,home]){
+  assert(!/feature-num|<span\b[^>]*>\s*0[1-9]\d*(?:\s*\/)?\s*<\/span>/i.test(source),'No numbered feature cards or decorative sequence labels');
+  assert(!/<(?:span|div)\b[^>]*class=["'][^"']*(?:card-num|card-number|step-num|step-number|feature-number)[^"']*["']/i.test(source),'No numbered card markers');
+}
+assert(!/counter-(?:increment|reset)\s*:\s*step\b|content\s*:\s*counter\(step\)/i.test(siteCss),'No generated workflow sequence numbers');
+for(const id of ['catering','employees','academy','locations','security']) assert(home.includes('id="'+id+'"'),'New marketing section: '+id);
+
 for(const expected of ['Coming soon','No hidden charges','No long-term contracts','Chilton App Works LLC','/privacy']) assert(home.includes(expected),expected);
 // Owner 2026-10-26: the public site does not describe features as planned, pending or future roadmap work.
 for(const page of ['dist/index.html','dist/privacy.html']){const text=readFileSync(page,'utf8').replace(/<script[\s\S]*?<\/script>/g,' ').replace(/<[^>]+>/g,' ');assert(!/\b(planned|pending|future development|in development|part of the plan|roadmap)\b/i.test(text),'No roadmap-status wording: '+page);}
