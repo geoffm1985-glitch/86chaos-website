@@ -107,13 +107,17 @@ export async function syncLaunchContact(record, cfg, fetcher = fetch) {
     // No PATCH to subscription status: an existing opt-out must never be reset.
     const created = await request('/contacts','POST',{email:record.email,...(record.name ? {first_name:record.name}:{}),segments:[{id:cfg.segment}]});
     if (!created.ok || typeof created.data.id !== 'string' || !created.data.id) throw new Error('Audience create unavailable');
-    return {state:'synced',contactId:created.data.id};
+    return {state:'synced',contactId:created.data.id,newContact:true};
   }
   if (!contact.ok || typeof contact.data.id !== 'string' || !contact.data.id || typeof contact.data.unsubscribed !== 'boolean') throw new Error('Audience lookup unavailable');
   if (contact.data.unsubscribed) return {state:'opted_out',contactId:contact.data.id};
   // Add membership only, never edit an existing contact's identity or unsubscribe state.
   const added = await request('/contacts/'+encodeURIComponent(contact.data.id)+'/segments/'+encodeURIComponent(cfg.segment),'POST');
-  if (!added.ok || added.data.id !== cfg.segment) throw new Error('Audience membership unavailable');
+  if (!added.ok || added.data.id !== cfg.segment) {
+    // A timeout or an already-present membership may have committed earlier.
+    const membership = await request('/contacts/'+encodeURIComponent(contact.data.id)+'/segments');
+    if (!membership.ok || !Array.isArray(membership.data.data) || !membership.data.data.some(row=>row.id===cfg.segment)) throw new Error('Audience membership unavailable');
+  }
   return {state:'synced',contactId:contact.data.id};
 }
 export function createSignupHandler({env = process.env, fetcher = fetch, store, now = () => Date.now(), uuid = randomUUID} = {}) {
@@ -153,7 +157,25 @@ export function createSignupHandler({env = process.env, fetcher = fetch, store, 
         if (!audience || current.audienceSync !== 'pending') return send(200,SUCCESS);
         try {
           const outcome = await syncLaunchContact(current,audience,fetcher);
-          await db.save(key,{...current,audienceSync:outcome.state,resendContactId:outcome.contactId,audienceSyncedAt:new Date(now()).toISOString()});
+          const synced={...current,audienceSync:outcome.state,resendContactId:outcome.contactId,audienceSyncedAt:new Date(now()).toISOString(),welcomeStatus:outcome.newContact?'attempted':'not_needed'};
+          await db.save(key,synced);
+          // A one-time transactional receipt, not a promotional broadcast. Never send it to an existing opt-out.
+          if (outcome.newContact) {
+            let welcomeStatus='unconfirmed';
+            try {
+              const greeting=current.name ? 'Hi '+current.name+',' : 'Hello,';
+              const reply='Geoffrey@86chaos.com';
+              const subject='Welcome to 86 Chaos launch updates';
+              const response=await fetcher('https://api.resend.com/emails',{
+                method:'POST',headers:{Authorization:'Bearer '+env.RESEND_API_KEY,'Content-Type':'application/json','Idempotency-Key':'launch-welcome-'+current.id},
+                body:JSON.stringify({from:cfg.from,to:[current.email],reply_to:reply,subject,text:greeting+'\n\nYour request for 86 Chaos product and launch updates has been recorded. No account or purchase has been created. You can withdraw consent at any time by emailing '+reply+'.\n\nChilton App Works LLC',html:'<div style="background:#10151b;color:#f4f2ee;padding:28px;font-family:Arial,sans-serif"><img src="https://www.86chaos.com/assets/logo-main.png" width="180" alt="86 Chaos"><h1 style="color:#e6b38e">You’re on the list.</h1><p>'+escapeHtml(greeting)+'</p><p>Your request for 86 Chaos product and launch updates has been recorded. No account or purchase has been created.</p><p>To withdraw consent at any time, email <a style="color:#e6b38e" href="mailto:Geoffrey@86chaos.com?subject=Unsubscribe">Geoffrey@86chaos.com</a>.</p><p>Chilton App Works LLC</p></div>'}),
+                signal:AbortSignal.timeout(4000)
+              });
+              const receipt=await response.json().catch(()=>({}));
+              if (response.ok && typeof receipt.id==='string' && receipt.id) welcomeStatus='sent';
+            } catch { /* Receipt failure must not undo a confirmed audience subscription. */ }
+            try { await db.save(key,{...synced,welcomeStatus}); } catch { /* Do not replay an uncertain receipt. */ }
+          }
           return send(200,outcome.state==='opted_out'?'Your request was received. Your existing unsubscribe preference has been preserved.':SUCCESS);
         } catch {
           // Keep the consent and already-sent owner notification; a retry does not resend it.
