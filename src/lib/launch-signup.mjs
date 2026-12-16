@@ -154,6 +154,7 @@ export function createSignupHandler({env = process.env, fetcher = fetch, store, 
       let record = await db.get(key);
       const audience = audienceConfig(env);
       const finishAudience = async current => {
+        if (current.audienceSync === 'opted_out') return send(200,'Your request was received. Your existing unsubscribe preference has been preserved.');
         if (!audience || current.audienceSync !== 'pending') return send(200,SUCCESS);
         try {
           const outcome = await syncLaunchContact(current,audience,fetcher);
